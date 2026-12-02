@@ -300,11 +300,45 @@ def metrics(src, t, full=True):
             "net_ins": 1 if buy > sell else -1 if sell > 2 * max(buy, 1) else 0, "price": st["price"]}
 
 
+RANKED = ("m1", "m6", "y1", "vol", "dd", "vs_ma", "sur")
+
+
+def with_ranks(ms):
+    """Add percentile ranks (0-1, higher = bigger raw value) for each metric across the candidate set.
+
+    Scores combine ranks, not raw values: raw returns (+800%/yr) would otherwise swamp every
+    other factor and the same moonshot would win all three horizons.
+    """
+    if not ms:
+        return []
+    df = pd.DataFrame([{k: m[k] for k in RANKED} for m in ms]).astype(float)
+    rk = df.rank(pct=True)
+    return [{**m, **{"r_" + k: float(rk.iloc[i][k]) for k in RANKED}} for i, m in enumerate(ms)]
+
+
 SCORES = {
-    "Short term (weeks)": lambda m: m["m1"] * 2 + m["vs_ma"] + m["sur"] / 100,
-    "Mid term (3-12 months)": lambda m: m["m6"] + m["y1"] * 0.5 + m["sur"] / 50 + 0.05 * m["net_ins"] - 0.3 * m["dd"] * -1,
-    "Long term (3+ years)": lambda m: m["vs_ma"] + m["y1"] * 0.3 - m["vol"] * 0.8 + m["dd"] + 0.05 * m["net_ins"],
+    # momentum + trend + recent earnings beats
+    "Short term (weeks)": lambda m: 2 * m["r_m1"] + m["r_vs_ma"] + 0.5 * m["r_sur"],
+    # 6-12m trend + earnings quality, penalise deep drawdowns (higher dd rank = shallower drawdown)
+    "Mid term (3-12 months)": lambda m: m["r_m6"] + 0.5 * m["r_y1"] + m["r_sur"] + 0.5 * m["r_dd"] + 0.2 * m["net_ins"],
+    # steady uptrend with LOW volatility and shallow drawdowns
+    "Long term (3+ years)": lambda m: 0.5 * m["r_y1"] + 0.5 * m["r_vs_ma"] + 1.5 * (1 - m["r_vol"]) + m["r_dd"] + 0.2 * m["net_ins"],
 }
+# long-term picks must be in the calmer half of the candidates
+ELIGIBLE = {"Long term (3+ years)": lambda m: m["r_vol"] <= 0.5}
+
+
+def choose_picks(ms):
+    """One distinct ticker per horizon (falls back to repeats only if there are too few candidates)."""
+    ms = with_ranks(ms)
+    chosen, picks = set(), []
+    for horizon, f in SCORES.items():
+        pool = [m for m in ms if ELIGIBLE.get(horizon, lambda _: True)(m)] or ms
+        fresh = [m for m in pool if m["t"] not in chosen] or pool
+        m = max(fresh, key=f)
+        chosen.add(m["t"])
+        picks.append((m["vol"] * 0.6 + abs(m["dd"]) * 0.4, horizon, m))
+    return picks
 
 
 SHORTLIST = 6  # outside candidates kept per horizon after the cheap price-only screen
@@ -327,18 +361,15 @@ def report_picks(tickers, src):
         extra = candidates(src, tickers)
         with ThreadPoolExecutor(max_workers=8) as ex:
             cheap = [m for m in ex.map(lambda t: _safe(metrics, src, t, False), extra) if m]
-        short = {m["t"] for f in SCORES.values() for m in sorted(cheap, key=f, reverse=True)[:SHORTLIST]}
+        ranked = with_ranks(cheap)
+        short = {m["t"] for f in SCORES.values() for m in sorted(ranked, key=f, reverse=True)[:SHORTLIST]}
         with ThreadPoolExecutor(max_workers=8) as ex:
             full = [m for m in ex.map(lambda t: _safe(metrics, src, t), sorted(short)) if m]
         ms += full
         n_out = len(cheap)
     if not ms:
         return "\n".join(out + ["Not enough data (is the watchlist empty?)."]) + DISCLAIMER
-    picks = []
-    for horizon, f in SCORES.items():
-        m = max(ms, key=f)
-        risk = m["vol"] * 0.6 + abs(m["dd"]) * 0.4
-        picks.append((risk, horizon, m))
+    picks = choose_picks(ms)
     out += [f"Scanned {len(tickers)} watchlist names" + (f" + {n_out} outside candidates (broad universe & Yahoo screeners)" if scope_all else " (watchlist only)") + ".",
             "Ranked from MOST to LEAST risky (risk = volatility + max drawdown over 1y):", ""]
     for i, (risk, horizon, m) in enumerate(sorted(picks, key=lambda x: -x[0]), 1):
@@ -346,7 +377,8 @@ def report_picks(tickers, src):
         out.append(f"{i}. **{horizon}: {m['t']}**{tag} (risk score {risk:.2f}) - 1m {pct(m['m1'])}, 6m {pct(m['m6'])}, 1y {pct(m['y1'])}, "
                    f"vs 52w MA {pct(m['vs_ma'])}, vol {m['vol']:.0%}, max drawdown {pct(m['dd'])}, avg EPS surprise {m['sur']:+.1f}%.")
     out += ["", "Picks come from your watchlist plus a broad universe, using momentum, trend, earnings surprises and insider flow. "
-            "Short-term favours momentum, mid-term earnings quality + 6-12m trend, long-term trend with low volatility. "
+            "Short-term favours momentum, mid-term earnings quality + 6-12m trend, long-term trend with low volatility "
+            "(only the calmer half of candidates qualify). Each horizon gets a different ticker. "
             "Set PICKS_SCOPE=watchlist to restrict to your own list."]
     return "\n".join(out) + DISCLAIMER
 
